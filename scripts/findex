@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# Everyday commands for a Findex server:  sudo findex help
+set -euo pipefail
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+. "$(dirname "$SELF")/lib/common.sh"
+
+usage() {
+  cat <<'H'
+sudo findex <command>
+
+  status                 what is running, and whether everything works
+  start | stop | restart
+  logs [service]         follow the log (api, worker, scheduler, proxy, ollama and others)
+  backup [folder]        encrypted copy of all data; Findex stops for the time it takes
+         --without-models   leave out the uploaded language models
+  restore <file>         replace all data with a backup
+  reset-mfa <username>   let somebody set up their authenticator again
+  verify-audit           check that nobody altered the audit log
+  renew-certs [host]     make new certificates, also for a new host name or address
+  uninstall              remove the program; asks before it deletes data
+  version
+
+To update, unpack the new package and run its install.sh.
+H
+}
+
+VOLUMES=(pgdata qdrant rabbitmq valkey objects uploads)
+volume_path() { docker volume inspect -f '{{.Mountpoint}}' "findex_$1"; }
+
+backup() {
+  local out=/var/backups/findex vols=("${VOLUMES[@]}" ollama) a
+  for a in "$@"; do
+    case "$a" in --without-models) vols=("${VOLUMES[@]}") ;; -*) die "unknown option $a" ;; *) out="$a" ;; esac
+  done
+  [ -s "$KEYS/backup.key" ] || die "$KEYS/backup.key is missing"
+  umask 077
+  mkdir -p "$out"
+  file="$out/findex-$(date +%Y%m%d-%H%M%S).tar.gpg"
+  local args=() need=0 v p free
+  for v in "${vols[@]}"; do
+    p="$(volume_path "$v")" || die "the data volume $v is missing"
+    need=$((need + $(du -sm "$p" | cut -f1)))
+    args+=(-C "$(dirname "$(dirname "$p")")" "findex_$v/_data")
+  done
+  free=$(df -Pm "$out" | awk 'NR==2 {print $4}')
+  [ "$free" -gt "$need" ] || die "not enough space in $out: about $need MB are needed and $free MB are free"
+  step "Backing up about $need MB. Findex is unavailable until this is done."
+  printf '%s\n%s\n' "$(cat "$HOME_DIR/VERSION")" "$(uname -m)" > "$PRIVATE/backup-info"
+  trap 'rm -f "$file.part"; dc up -d >/dev/null 2>&1 || true' EXIT
+  dc stop >/dev/null 2>&1
+  tar --numeric-owner -cf - -C "$DEPLOY" private/backup-info .env private -C "$(dirname "$KEYS")" "$(basename "$KEYS")/ca" "${args[@]}" \
+    | gpg --batch --yes --quiet --no-symkey-cache --pinentry-mode loopback --passphrase-file "$KEYS/backup.key" \
+          --symmetric --cipher-algo AES256 --compress-algo zlib -o "$file.part"
+  mv "$file.part" "$file"
+  trap - EXIT
+  start_all 300
+  ok "$file ($(du -h "$file" | cut -f1))"
+  warn "Copy it to another place. To restore it you need the password in $KEYS/backup.key; keep that elsewhere, too."
+  warn "The original documents in $(env_get FINDEX_DOCUMENTS) are not part of it."
+}
+
+restore() {
+  local file="${1:?which file?}" mp v key="$KEYS/backup.key"
+  [ -f "$file" ] || die "$file does not exist"
+  [ -f "$ENV_FILE" ] || die "install Findex first, with install.sh, then restore"
+  umask 077
+  work="$(mktemp -d "$HOME_DIR/restore.XXXXXX")"  # holds decrypted data; not local, because the clean-up at exit needs it
+  trap 'rm -rf "$work"' EXIT
+  if [ -n "${FINDEX_BACKUP_PASSWORD_FILE:-}" ]; then key="$FINDEX_BACKUP_PASSWORD_FILE"; fi
+  step "Opening the backup"
+  gpg --batch --quiet --no-symkey-cache --pinentry-mode loopback --passphrase-file "$key" --decrypt "$file" 2>/dev/null \
+    | tar --numeric-owner -xpf - -C "$work" \
+    || die "the backup could not be opened. If it comes from another server, put its backup password in a file and set FINDEX_BACKUP_PASSWORD_FILE"
+  [ "$(sed -n 2p "$work/private/backup-info")" = "$(uname -m)" ] || die "this backup comes from a server with another type of processor"
+  ok "made with version $(sed -n 1p "$work/private/backup-info")"
+  ask "This replaces ALL data in this Findex installation. Continue?" || die "nothing was changed"
+  # keep what belongs to this server: its address, folders and image versions
+  for v in FINDEX_HOST FINDEX_HTTPS_PORT FINDEX_DOCUMENTS FINDEX_VERSION FINDEX_TEI_IMAGE; do
+    if grep -q "^$v=" "$ENV_FILE"; then
+      grep -v "^$v=" "$work/.env" > "$work/.env.new" || true
+      grep "^$v=" "$ENV_FILE" >> "$work/.env.new"; mv "$work/.env.new" "$work/.env"
+    fi
+  done
+  dc down >/dev/null 2>&1
+  for v in "${VOLUMES[@]}" ollama; do
+    if [ ! -d "$work/findex_$v/_data" ]; then warn "$v is not in this backup; the current content stays"; continue; fi
+    mp="$(volume_path "$v")"
+    [ -n "$mp" ] && [ -d "$mp" ] || die "the data volume $v is missing"
+    find "$mp" -mindepth 1 -delete
+    tar --numeric-owner -C "$work/findex_$v/_data" -cf - . | tar --numeric-owner -C "$mp" -xpf -
+  done
+  rm -rf "$PRIVATE" "$KEYS/ca"
+  cp -a "$work/private" "$PRIVATE"; cp -a "$work/$(basename "$KEYS")/ca" "$KEYS/ca"
+  cp "$work/.env" "$ENV_FILE"; chmod 600 "$ENV_FILE"
+  "$HOME_DIR/scripts/certs.sh" "$(env_get FINDEX_HOST)"
+  dc run --rm -T migrate </dev/null
+  start_all 300
+  ok "restored. Accounts and passwords are those of the backup."
+}
+
+cmd="${1:-help}"; [ $# -eq 0 ] || shift
+case "$cmd" in
+  help|-h|--help) usage; exit 0 ;;
+  version) cat "$HOME_DIR/VERSION"; exit 0 ;;
+esac
+need_root
+[ -f "$ENV_FILE" ] || die "Findex is not installed in $HOME_DIR"
+case "$cmd" in
+  status)
+    dc ps --format 'table {{.Service}}\t{{.Status}}'
+    if ready; then ok "Findex works: $(url)"; else die "Findex is not ready. Details: sudo findex logs api"; fi
+    crt="$PRIVATE/tls/proxy/tls.crt"
+    openssl x509 -in "$crt" -noout -checkend 2592000 >/dev/null || warn "the certificate expires within 30 days: sudo findex renew-certs"
+    ;;
+  start) start_all 300; ok "Findex works: $(url)" ;;
+  stop) dc stop; ok "stopped; it stays stopped until: sudo findex start" ;;
+  restart) dc restart; wait_ready 300 || die "Findex did not become ready: sudo findex logs"; ok "Findex works" ;;
+  logs) dc logs -f --tail=200 "$@" ;;
+  backup) backup "$@" ;;
+  restore) restore "$@" ;;
+  reset-mfa) dc exec -T --user 10001 api python -m enterprise_search.ops reset-mfa "${1:?which username?}" ;;
+  verify-audit) dc exec -T --user 10001 api python -m enterprise_search.ops verify-audit ;;
+  renew-certs)
+    if [ -n "${1:-}" ]; then [[ "$1" =~ ^[A-Za-z0-9.:-]+$ ]] || die "that is not a valid name or address"; env_set FINDEX_HOST "$1"; fi
+    [ ! -f "$PRIVATE/own-certificate" ] || warn "your own certificate for the web address stays; replace it with: sudo ./install.sh --cert FILE --key FILE"
+    "$HOME_DIR/scripts/certs.sh" "$(env_get FINDEX_HOST)" "$(hostname -I | awk '{print $1}')"
+    dc up -d --force-recreate >/dev/null 2>&1
+    wait_ready 300 || die "Findex did not become ready: sudo findex logs"
+    ok "new certificates are in use: $(url)"
+    ;;
+  uninstall)
+    ask "Stop Findex and remove the program?" || die "nothing was changed"
+    if ask "Also delete ALL data (accounts, search index, conversations, models)? This can't be undone."; then
+      dc --profile setup down -v
+      rm -rf "$PRIVATE" "$ENV_FILE" "$KEYS"
+      ok "data deleted. Backups in /var/backups/findex and the documents folder stay."
+    else
+      dc --profile setup down
+      ok "the data stays in Docker volumes, $ENV_FILE and $KEYS. Run install.sh again to continue with it."
+    fi
+    rm -f "${FINDEX_BIN:-/usr/local/bin}/findex"
+    rm -rf "${HOME_DIR:?}/src" "$HOME_DIR/web" "$HOME_DIR/docs" "$HOME_DIR/alembic"
+    ;;
+  *) usage; exit 2 ;;
+esac

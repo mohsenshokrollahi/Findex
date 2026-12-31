@@ -1,0 +1,16 @@
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS build
+WORKDIR /web
+ENV NEXT_TELEMETRY_DISABLED=1
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund --ignore-scripts
+COPY web ./
+RUN npm run build
+
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
+WORKDIR /web
+ENV NODE_ENV=production PORT=3000 HOSTNAME=0.0.0.0 NEXT_TELEMETRY_DISABLED=1
+COPY --from=build /web/.next/standalone ./
+COPY --from=build /web/.next/static ./.next/static
+USER 1000:1000
+EXPOSE 3000
+CMD ["node", "server.js"]

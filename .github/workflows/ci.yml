@@ -1,0 +1,56 @@
+name: ci
+on:
+  push:
+  pull_request:
+  schedule: [{cron: "0 5 * * 1"}]  # new vulnerabilities also appear when the code doesn't change
+permissions: {contents: read}
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: {POSTGRES_PASSWORD: dev}
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    env: {ES_TEST_DATABASE_URL: "postgresql+psycopg://postgres:dev@localhost:5432/es_test"}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --frozen
+      - run: uv run ruff check src tests
+      - run: uv run mypy
+      - run: uv run pytest -q
+      - run: uv export -q --frozen --no-dev --no-emit-project > /tmp/req.txt && uvx pip-audit -r /tmp/req.txt --require-hashes --disable-pip
+  web:
+    runs-on: ubuntu-24.04
+    defaults: {run: {working-directory: web}}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 24, cache: npm, cache-dependency-path: web/package-lock.json}
+      - run: npm ci --ignore-scripts
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: npm audit --omit=dev --audit-level=high
+  install:
+    # a complete installation on a fresh Ubuntu machine
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get install -y -qq shellcheck && shellcheck -x -P SCRIPTDIR -e SC1091 install.sh scripts/findex scripts/*.sh scripts/lib/common.sh
+      - run: scripts/package.sh && mkdir /tmp/p && tar -xzf dist/findex-*.tar.gz -C /tmp/p
+      - run: cd /tmp/p/findex-* && sudo ./install.sh --host findex.test --yes
+      - run: sudo findex status && sudo findex verify-audit && sudo findex backup
+      - run: yes | sudo script -qec "findex restore $(sudo ls /var/backups/findex/*.gpg | head -1)" /dev/null && sudo findex status
+      - if: failure()
+        run: sudo docker ps -a; for c in $(sudo docker ps -aq); do sudo docker logs --tail 40 "$c"; done
+      - name: Scan the images
+        run: |
+          for i in $(sudo docker image ls --format '{{.Repository}}:{{.Tag}}' | grep ^findex/); do
+            sudo docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "$i"
+          done
+      - name: Look for secrets in the code
+        run: docker run --rm -v "$PWD:/src:ro" aquasec/trivy:latest fs --scanners secret --exit-code 1 /src

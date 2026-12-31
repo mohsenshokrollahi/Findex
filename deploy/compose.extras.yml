@@ -1,0 +1,30 @@
+# Optional additions. NOT TESTED together with the rest. Switch one on with FINDEX_PROFILES in deploy/.env:
+#   antivirus   ClamAV checks every file before it is read (about 1.5 GB of memory; also set ES_CLAMAV_HOST=clamav; Intel/AMD only)
+#   monitoring  Prometheus and Grafana, on http://127.0.0.1:3001 of the server only
+services:
+  clamav:
+    profiles: [antivirus]
+    image: clamav/clamav:1.4@sha256:e52e6f2993b54546561fc1f574e5ceba98c05f1b09fc74471f54297cabb3f89b
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    volumes: [clamav:/var/lib/clamav]
+    networks: [data, lan]  # it downloads new virus definitions
+  prometheus:
+    profiles: [monitoring]
+    image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes: [./prometheus:/etc/prometheus:ro, prometheus:/prometheus]
+    networks: [front]
+  grafana:
+    profiles: [monitoring]
+    image: grafana/grafana:13.4.1@sha256:5733544633c2af3000acf7cb689848aaa9a87f8562d15e3f27b3f0f1341263a7
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment: {GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_PASSWORD}", GF_USERS_ALLOW_SIGN_UP: "false", GF_ANALYTICS_REPORTING_ENABLED: "false"}
+    ports: ["127.0.0.1:3001:3000"]
+    volumes: [./grafana/provisioning:/etc/grafana/provisioning:ro, ./grafana/dashboards:/var/lib/grafana/dashboards:ro, grafana:/var/lib/grafana]
+    networks: [front, edge]
+volumes: {clamav: {}, prometheus: {}, grafana: {}}

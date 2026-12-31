@@ -1,0 +1,23 @@
+tls:
+  options:
+    default:
+      minVersion: VersionTLS12
+      sniStrict: false  # people may open Findex by its IP address
+  stores:
+    default:
+      defaultCertificate: {certFile: /certs/tls.crt, keyFile: /certs/tls.key}
+http:
+  routers:
+    api:
+      rule: PathPrefix(`/api/`) || Path(`/health`) || Path(`/ready`)
+      entryPoints: [websecure]
+      service: api
+      tls: {}
+    web:
+      rule: PathPrefix(`/`)
+      entryPoints: [websecure]
+      service: web
+      tls: {}
+  services:
+    api: {loadBalancer: {servers: [{url: "http://api:8000"}], responseForwarding: {flushInterval: 50ms}}}
+    web: {loadBalancer: {servers: [{url: "http://web:3000"}]}}

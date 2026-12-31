@@ -1,0 +1,13 @@
+*
+!pyproject.toml
+!uv.lock
+!alembic.ini
+!alembic
+!src
+!web
+web/node_modules
+web/.next
+web/__tests__
+web/tsconfig.tsbuildinfo
+**/__pycache__
+**/*.pyc

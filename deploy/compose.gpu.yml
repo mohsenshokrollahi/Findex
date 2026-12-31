@@ -1,0 +1,28 @@
+# Optional: models on an NVIDIA graphics card. NOT TESTED. See "Servers with a graphics card" in docs/INSTALL.md.
+#   Put the models in deploy/models/{embedding,reranker,generation} and set the values listed there in deploy/.env.
+x-gpu: &gpu {resources: {reservations: {devices: [{driver: nvidia, count: 1, capabilities: [gpu]}]}}}
+x-model: &model
+  restart: unless-stopped
+  init: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  networks: [models]
+  deploy: *gpu
+services:
+  tei-embed: {mem_limit: 8g, deploy: *gpu}
+  tei-rerank:
+    <<: *model
+    image: ghcr.io/huggingface/text-embeddings-inference:1.9@sha256:02864b69c15e4f247b8306b0be8801d6800fed97702185fb19d98170e956fab1
+    command: [--model-id, /model, --port, "8080", --hostname, 0.0.0.0]
+    volumes: [./models/reranker:/model:ro]
+  vllm:
+    <<: *model
+    image: vllm/vllm-openai:v0.36.0@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2
+    command: [--model, /model, --served-model-name, "${ES_GENERATION_MODEL:-generation}", --max-model-len, "8192"]
+    environment: {HF_HUB_OFFLINE: "1", TRANSFORMERS_OFFLINE: "1", VLLM_NO_USAGE_STATS: "1"}
+    ipc: private
+    shm_size: 4g
+    volumes: [./models/generation:/model:ro]
+  ollama: {deploy: *gpu}
+  api: {environment: {ES_GENERATION_MODEL: "${ES_GENERATION_MODEL:-generation}"}}
+  bootstrap: {environment: {ES_GENERATION_MODEL: "${ES_GENERATION_MODEL:-generation}", ES_RERANKER_MODEL: "${ES_RERANKER_MODEL:-BAAI/bge-reranker-v2-m3}"}}

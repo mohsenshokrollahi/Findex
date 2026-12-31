@@ -1,0 +1,34 @@
+# Each rule fires only after its condition has held for 5 consecutive minutes (R22.8).
+groups:
+  - name: enterprise-search
+    rules:
+      - alert: ModelUnhealthy
+        # The LLM_Manager marks a model unhealthy after 3 consecutive failed health checks.
+        expr: es_model_healthy == 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "Model {{ $labels.model }} is unhealthy"
+      - alert: IngestionFailureRateHigh
+        # The threshold (0 to 100 percent, default 5) is the Admin-configured gauge es_ingest_failure_threshold_percent.
+        expr: >
+          100 * sum(rate(es_ingest_documents_total{outcome="failed"}[5m])) / sum(rate(es_ingest_documents_total[5m]))
+          > on() es_ingest_failure_threshold_percent
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Ingestion failure rate is above the configured threshold"
+      - alert: SearchLatencyP95High
+        expr: >
+          histogram_quantile(0.95, sum by (le) (rate(es_search_duration_seconds_bucket[5m])))
+          > on() es_search_p95_target_seconds
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Search p95 latency is above its target"
+      - alert: IndexFreshnessHigh
+        expr: es_index_freshness_seconds > on() es_index_freshness_target_seconds
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "The index has not been updated within its freshness target"

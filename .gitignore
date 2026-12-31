@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.venv/
+node_modules/
+.pytest_cache/
+.hypothesis/
+.mypy_cache/
+.ruff_cache/
+.env
+web/.next/
+web/tsconfig.tsbuildinfo
+web/next-env.d.ts
+deploy/private/
+deploy/models/
+dist/
+.DS_Store
